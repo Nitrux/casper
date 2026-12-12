@@ -2,7 +2,7 @@ Source: nx-casper
 Section: misc
 Priority: optional
 Maintainer: Nitrux Latinoamericana S.C. <hello@nxos.org>
-Build-Depends: debhelper (>= 13)
+Build-Depends: debhelper-compat (= 13)
 Standards-Version: 3.9.3
 
 Package: nx-casper
