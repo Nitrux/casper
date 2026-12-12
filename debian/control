@@ -1,0 +1,18 @@
+Source: nx-casper
+Section: misc
+Priority: optional
+Maintainer: Nitrux Latinoamericana S.C. <hello@nxos.org>
+Build-Depends: debhelper (>= 13)
+Standards-Version: 3.9.3
+
+Package: nx-casper
+Architecture: all
+Section: misc
+Priority: extra
+Depends: ${misc:Depends}, initramfs-tools, busybox-initramfs, dmsetup, sudo, eject, uuid-runtime, util-linux (>= 2.15-1), file, lzma, udev (>= 174), cifs-utils, dwarfs-tools, e2fsprogs, fdisk
+Provides: casper (= ${binary:Version})
+Replaces: casper
+Conflicts: casper, usplash (<< 0.4-43), live-initramfs
+Breaks: genext2fs (<< 1.4.1)
+Tag: admin::boot, admin::filesystem, implemented-in::shell, protocol::smb, role::plugin, scope::utility, special::completely-tagged, works-with-format::iso9660
+Description: Run a "live" preinstalled system from read-only media

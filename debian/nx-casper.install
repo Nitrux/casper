@@ -1,0 +1,5 @@
+bin/casper-new-uuid		sbin
+bin/casper-snapshot		sbin
+hooks				usr/share/initramfs-tools
+scripts				usr/share/initramfs-tools
+casper.conf			etc

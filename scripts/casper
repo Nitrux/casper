@@ -1,0 +1,1006 @@
+#!/bin/sh
+
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Copyright (C) 2026 Uri Herrera <uri_herrera@nxos.org>
+
+# set -e
+
+export PATH=/usr/bin:/usr/sbin:/bin:/sbin
+
+mountpoint=/cdrom
+LIVE_MEDIA_PATH=casper
+LAYERFS_PATH=${LAYERFS_PATH:-}
+[ -f /conf/uuid.conf ] && UUID="$(cat /conf/uuid.conf)"
+
+home_persistence="home-rw"
+root_snapshot_label="casper-sn"
+home_snapshot_label="home-sn"
+
+USERNAME=casper
+USERFULLNAME="Live session user"
+HOST=live
+BUILD_SYSTEM=Custom
+
+mkdir -p $mountpoint
+tried=/tmp/tried
+
+# Configuration is copied into the generated initramfs by the build hook.
+# shellcheck disable=SC1091
+[ -f /etc/casper.conf ] && . /etc/casper.conf
+export USERNAME USERFULLNAME HOST BUILD_SYSTEM
+
+# Provided by the installed system or generated initramfs.
+# shellcheck source=/dev/null
+. /scripts/casper-helpers
+
+if [ ! -f /casper.vars ]; then
+    touch /casper.vars
+fi
+
+parse_cmdline() {
+    # Kernel command-line arguments are whitespace-separated words.
+    # shellcheck disable=SC2013
+    for x in $(cat /proc/cmdline); do
+        case $x in
+            showmounts|show-cow)
+                export SHOWMOUNTS='Yes' ;;
+            persistent)
+                export PERSISTENT="Yes" ;;
+            nopersistent)
+                export PERSISTENT="" NOPERSISTENT="Yes" ;;
+            persistent-path=*)
+                export PERSISTENT_PATH="${x#persistent-path=}" ;;
+            ip=*)
+                STATICIP=${x#ip=}
+                if [ "${STATICIP}" = "" ]; then
+                    STATICIP="frommedia"
+                fi
+                export STATICIP ;;
+            url=*.iso)
+                export NETBOOT=url
+                export URL="${x#url=}" ;;
+            iso-url=*.iso)
+                export NETBOOT=url
+                export URL="${x#iso-url=}" ;;
+            uuid=*)
+                UUID=${x#uuid=} ;;
+            ignore_uuid)
+                UUID="" ;;
+            live-media=*)
+                LIVEMEDIA="${x#live-media=}"
+                export LIVEMEDIA
+                echo "export LIVEMEDIA=\"$LIVEMEDIA\"" >> /etc/casper.conf ;;
+            live-media-path=*)
+                LIVE_MEDIA_PATH="${x#live-media-path=}"
+                export LIVE_MEDIA_PATH
+                echo "export LIVE_MEDIA_PATH=\"$LIVE_MEDIA_PATH\"" >> /etc/casper.conf ;;
+            layerfs-path=*)
+                export LAYERFS_PATH="${x#layerfs-path=}"
+                echo "export LAYERFS_PATH=\"$LAYERFS_PATH\"" >> /etc/casper.conf ;;
+            nfsroot=*)
+                export NFSROOT="${x#nfsroot=}" ;;
+            netboot=*)
+                export NETBOOT="${x#netboot=}" ;;
+            toram)
+                export TORAM="Yes" ;;
+            todisk=*)
+                export TODISK="${x#todisk=}" ;;
+            hostname=*)
+                export CMD_HOST="${x#hostname=}" ;;
+            userfullname=*)
+                export CMD_USERFULLNAME="${x#userfullname=}" ;;
+            username=*)
+                export CMD_USERNAME="${x#username=}" ;;
+        esac
+    done
+}
+
+# BusyBox ash supports function-local variables.
+# shellcheck disable=SC3043
+is_casper_path() {
+    local path="$1" image
+    for image in "$path/$LIVE_MEDIA_PATH"/*.dwarfs \
+                 "$path/$LIVE_MEDIA_PATH"/*.squashfs \
+                 "$path/$LIVE_MEDIA_PATH"/*.ext2; do
+        [ -f "$image" ] && return 0
+    done
+    for image in "$path/$LIVE_MEDIA_PATH"/*.dir; do
+        [ -d "$image" ] && return 0
+    done
+    return 1
+}
+
+matches_uuid() {
+    if [ -z "$UUID" ]; then
+        return 0
+    fi
+    path="$1"
+    for try_uuid_file in "$path/.disk/casper-uuid"*; do
+        [ -e "$try_uuid_file" ] || continue
+        try_uuid="$(cat "$try_uuid_file")"
+        if [ "$UUID" = "$try_uuid" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+get_backing_device() {
+    case "$1" in
+        *.squashfs|*.ext2)
+            setup_loop "$1" loop "/sys/block/loop*"
+            ;;
+        *.dir)
+            echo "directory"
+            ;;
+        *)
+            panic "Unrecognized casper filesystem: $1"
+            return 1
+            ;;
+    esac
+}
+
+mount_live_image() {
+    # BusyBox ash and the installed Debian sh support local variables.
+    # shellcheck disable=SC3043
+    local image="$1" target="$2" backdev fstype
+    mkdir -p "$target" || return 1
+    case "$image" in
+        *.dwarfs)
+            modprobe -q fuse || { panic "Cannot load FUSE for DwarFS"; return 1; }
+            [ -c /dev/fuse ] || mknod /dev/fuse c 10 229 || return 1
+            # Run as root, preserving modes for overlay copy-up and access
+            # by unprivileged live-session processes.
+            /usr/bin/dwarfs "$image" "$target" -o allow_other,default_permissions,suid,dev || {
+                panic "Cannot mount DwarFS image $image"; return 1;
+            }
+            ;;
+        *)
+            backdev=$(get_backing_device "$image") || return 1
+            fstype=$(get_fstype "$backdev")
+            case "$fstype" in
+                ''|unknown)
+                    losetup -d "$backdev"
+                    panic "Unknown filesystem on $image"
+                    return 1
+                    ;;
+            esac
+            mount -t "$fstype" -o ro,noatime "$backdev" "$target" || {
+                losetup -d "$backdev"
+                panic "Cannot mount live image $image"; return 1;
+            }
+            ;;
+    esac
+}
+
+mount_images_in_directory() {
+    if is_casper_path "$1"; then
+        setup_overlay "$1/$LIVE_MEDIA_PATH" "$2"
+    else
+        panic "No supported live filesystem in $1/$LIVE_MEDIA_PATH"
+        return 1
+    fi
+}
+
+is_nice_device() {
+    case "$1" in /sys/block/dm-*) return 0 ;; esac
+    udevadm info --query=all --path="${1#/sys}" | grep -q '^DEVTYPE=disk$'
+}
+
+# BusyBox ash supports function-local variables.
+# shellcheck disable=SC3043
+copy_live_to() {
+    local copyfrom="$1" copytodev="$2" copyto="${1}_swap"
+    local size freespace fstype dev
+    size=$(fs_size "" "$copyfrom" used) || return 1
+    if [ "$copytodev" = ram ]; then
+        freespace=$(awk '/^MemAvailable:/ { print $2; found=1; exit }
+            /^MemFree:/ { free=$2 } /^Cached:/ { cache=$2 }
+            END { if (!found) print free+cache }' /proc/meminfo)
+        fstype=tmpfs
+        dev=tmpfs
+    elif [ -b "$copytodev" ]; then
+        dev=$copytodev
+        fstype=$(get_fstype "$dev") || return 1
+        freespace=$(fs_size "$dev") || return 1
+    else
+        log_warning_msg "$copytodev is not a block device"
+        return 1
+    fi
+    if [ "$freespace" -lt "$size" ]; then
+        log_warning_msg "Not enough free space (${freespace}k < ${size}k) to copy live media"
+        return 1
+    fi
+    mkdir -p "$copyto" || return 1
+    if [ "$copytodev" = ram ]; then
+        mount -t tmpfs -o "size=${size}k" "$dev" "$copyto" || return 1
+    else
+        mount -t "$fstype" "$dev" "$copyto" || return 1
+    fi
+    # Include every hidden file, not only .disk. Keep the original mounted
+    # until the copy is complete so a failed copy can safely fall back.
+    if ! cp -a "$copyfrom/." "$copyto/"; then
+        umount "$copyto"
+        rmdir "$copyto"
+        return 1
+    fi
+    if ! umount "$copyfrom"; then
+        umount "$copyto"
+        rmdir "$copyto"
+        return 1
+    fi
+    if ! mount -o move "$copyto" "$copyfrom"; then
+        panic "Cannot move copied live medium to $copyfrom"
+        return 1
+    fi
+    rmdir "$copyto"
+}
+
+# BusyBox ash supports function-local variables.
+# shellcheck disable=SC3043
+do_netmount() {
+    local rc=1
+
+    if [ "${NFSROOT}" = "auto" ]; then
+        NFSROOT=${ROOTSERVER}:${ROOTPATH}
+    fi
+
+    # quiet is supplied by initramfs-tools before Casper is sourced.
+    # shellcheck disable=SC2154
+    [ "$quiet" != "y" ] && log_begin_msg "Trying netboot from ${NFSROOT}"
+
+    if [ "${NETBOOT}" = "url" ] ; then
+        if do_urlmount; then
+            rc=0
+        fi
+    elif [ "${NETBOOT}" != "nfs" ] && do_cifsmount ; then
+        rc=0
+    elif do_nfsmount ; then
+        NETBOOT="nfs"
+        export NETBOOT
+        rc=0
+    fi
+
+    # quiet is supplied by initramfs-tools before Casper is sourced.
+    # shellcheck disable=SC2154
+    [ "$quiet" != "y" ] && log_end_msg
+    return ${rc}
+}
+
+# BusyBox ash supports function-local variables.
+# shellcheck disable=SC3043
+do_nfsmount() {
+    local rc=1 i=0
+    modprobe "${MP_QUIET}" nfs
+
+    # quiet is supplied by initramfs-tools before Casper is sourced.
+    # shellcheck disable=SC2154
+    [ "$quiet" != "y" ] && log_begin_msg "Trying nfsmount -o nolock -o ro ${NFSOPTS} ${NFSROOT} ${mountpoint}"
+    # FIXME: This while loop is an ugly HACK round an nfs bug
+    i=0
+    while [ "$i" -lt 60 ]; do
+        if nfsmount -o "nolock,ro${NFSOPTS:+,$NFSOPTS}" "${NFSROOT}" "${mountpoint}"; then
+            if is_casper_path $mountpoint && matches_uuid $mountpoint; then
+                rc=0
+            else
+                umount $mountpoint
+            fi
+            break
+        fi
+        sleep 1
+        i=$((i + 1))
+    done
+    return ${rc}
+}
+
+# BusyBox ash supports function-local variables.
+# shellcheck disable=SC3043
+do_urlmount() {
+    local rc=1 target user_agent
+    modprobe "${MP_QUIET}" isofs
+
+    # quiet is supplied by initramfs-tools before Casper is sourced.
+    # shellcheck disable=SC2154
+    [ "$quiet" != "y" ] && log_begin_msg "Trying to download and mount ${URL}"
+
+    target=$(basename "${URL}")
+    # Identify this fork and distinguish automated from interactive netboot.
+    user_agent="nx-casper/${CASPER_VERSION:-unknown} (${DPKG_ARCH:-unknown})"
+    if [ "${INTERACTIVE_NETBOOT}" != y ]; then
+        user_agent="$user_agent non-interactive"
+    fi
+
+    if wget -U "$user_agent" "$URL" -O "$target"; then
+        if mount -o ro "${target}" "${mountpoint}"; then
+            if is_casper_path $mountpoint && matches_uuid $mountpoint; then
+                rc=0
+            else
+                umount $mountpoint
+            fi
+        fi
+    fi
+
+    return ${rc}
+}
+
+# BusyBox ash supports function-local variables.
+# shellcheck disable=SC3043
+do_cifsmount() {
+    local rc=1 CIFSOPTS
+    if [ -x "/sbin/mount.cifs" ]; then
+        if [ -z "${NFSOPTS}" ]; then
+            CIFSOPTS="-ouser=root,password="
+        else
+            CIFSOPTS="${NFSOPTS}"
+        fi
+
+        # quiet is supplied by initramfs-tools before Casper is sourced.
+        # shellcheck disable=SC2154
+        [ "$quiet" != "y" ] && log_begin_msg "Trying mount.cifs ${NFSROOT} ${mountpoint} ${CIFSOPTS}"
+        modprobe "${MP_QUIET}" cifs
+
+        if mount.cifs "${NFSROOT}" "${mountpoint}" "${CIFSOPTS}" ; then
+            if is_casper_path $mountpoint && matches_uuid $mountpoint; then
+                rc=0
+            else
+                umount $mountpoint
+            fi
+        fi
+    fi
+    return ${rc}
+}
+
+do_interactive_netmount() {
+    rc=1
+    if [ -x /bin/plymouth ] && plymouth --ping; then
+        plymouth hide-splash
+        sleep 1
+    fi
+    echo "Unable to find a medium containing a live file system"
+    echo "Attempt interactive netboot from a URL?"
+    # BusyBox ash supports prompting with read -p.
+    # shellcheck disable=SC3045
+    read -r -p "yes no (default yes): " RET
+    if [ "$RET" = "no" ]; then
+        return ${rc}
+    fi
+
+    # zdev
+    if type lszdev 2>/dev/null 1>/dev/null; then
+        echo "Available qeth devices:"
+        # shellcheck disable=SC2005 disable=SC2046
+        echo $(lszdev qeth --offline --columns id --no-headings | sed 's/:.*//') | fold -s -w 79
+        # BusyBox ash supports prompting with read -p.
+        # shellcheck disable=SC3045
+        read -r -p "zdev to activate (comma separated, optional): " zdev
+        if [ -n "$zdev" ]; then
+            echo "Device attributes are optional. Examples: portno=1 layer2=0"
+            # BusyBox ash supports prompting with read -p.
+            # shellcheck disable=SC3045
+            read -r -p "zdev attributes (optional): " zdev_attrs
+            # Device IDs form one argument; attributes are separate words.
+            # shellcheck disable=SC2086
+            if ! chzdev -e "$zdev" $zdev_attrs; then
+                echo "Failed to configure $zdev."
+                echo "Note that portno and layer2 can only be set while the"
+                echo "device is offline."
+            fi
+        fi
+    fi
+
+    # dhcp vs static
+    echo "Two methods available for IP configuration:"
+    echo "  * static: for static IP configuration"
+    echo "  * dhcp: for automatic IP configuration"
+    # BusyBox ash supports prompting with read -p.
+    # shellcheck disable=SC3045
+    read -r -p "static dhcp (default 'dhcp'): " proto
+    # Yet support all the things linux kernel does
+    case $proto in
+        static|off|none)
+            proto=none
+            # BusyBox ash supports prompting with read -p.
+            # shellcheck disable=SC3045
+            read -r -p "ip: " ipaddr
+            default_netmask=255.255.255.0
+            # BusyBox ash supports prompting with read -p.
+            # shellcheck disable=SC3045
+            read -r -p "netmask (default $default_netmask): " netmask
+            if [ -z "$netmask" ]; then
+                netmask=$default_netmask
+            fi
+            default_gw=${ipaddr%.*}.1
+            # BusyBox ash supports prompting with read -p.
+            # shellcheck disable=SC3045
+            read -r -p "gateway (default $default_gw): " gateway
+            if [ -z "$gateway" ]; then
+                gateway=$default_gw
+            fi
+            default_dns=$gateway
+            # BusyBox ash supports prompting with read -p.
+            # shellcheck disable=SC3045
+            read -r -p "dns (default $default_dns): " dns
+            if [ -z "$dns" ]; then
+                dns=$default_dns
+            fi
+            ;;
+        dhcp|on|any|"")
+            export IP="dhcp" ;;
+        *)
+            echo invalid option ;;
+    esac
+
+    # vlan
+    # BusyBox ash supports prompting with read -p.
+    # shellcheck disable=SC3045
+    read -r -p "vlan id (optional): " vlanid
+
+    # pick interface
+    # Kernel network interface names cannot contain whitespace or slashes.
+    # shellcheck disable=SC2010
+    interfaces=$(ls /sys/class/net | grep -vx lo | sort)
+    count=$(printf '%s\n' "$interfaces" | wc -w)
+    default_device=$(printf '%s\n' "$interfaces" | head -n 1)
+    if [ -n "$vlanid" ] || [ "$proto" = "none" ]; then
+        if [ "$count" -gt 1 ]; then
+            echo "Available interfaces:"
+            printf '%s\n' "$interfaces" | awk 'NR > 1 { printf " " } { printf "%s", $0 } END { printf "\n" }' | fold -s -w 79
+            # BusyBox ash supports prompting with read -p.
+            # shellcheck disable=SC3045
+            read -r -p "device (default $default_device): " DEVICE
+        fi
+        if [ -z "$DEVICE" ]; then
+            DEVICE=$default_device
+        fi
+    fi
+
+    # BusyBox ash supports prompting with read -p.
+    # shellcheck disable=SC3045
+    read -r -p "Live ISO URL: " url
+    if [ -z "$url" ]; then
+        panic "A live ISO URL is required"
+        return 1
+    fi
+    # BusyBox ash supports prompting with read -p.
+    # shellcheck disable=SC3045
+    read -r -p "http_proxy (optional): " http_proxy
+    if [ -n "$http_proxy" ]; then
+        export http_proxy="$http_proxy"
+    fi
+
+    if [ -n "$vlanid" ]; then
+        export VLAN="$DEVICE.$vlanid:$DEVICE"
+        DEVICE=$DEVICE.$vlanid
+    fi
+
+    if [ "$proto" = none ]; then
+        export IP="$ipaddr::$gateway:$netmask::$DEVICE:$proto:$dns"
+    fi
+
+    echo Configuring networking...
+
+    configure_networking
+
+    export NETBOOT=url
+    export URL="$url"
+    INTERACTIVE_NETBOOT=y
+    do_netmount
+}
+
+# BusyBox ash supports function-local variables.
+# shellcheck disable=SC3043
+do_snap_copy() {
+    local fromdev="$1" todir="$2" snap_type="$3" tomount fstype result=0
+    if [ ! -b "$fromdev" ]; then
+        log_warning_msg "Unable to find the snapshot $snap_type medium"
+        return 1
+    fi
+    fstype=$(get_fstype "$fromdev") || return 1
+    tomount=$(mktemp -d /mnt/casper-snapshot-XXXXXX) || return 1
+    if ! mount -t "$fstype" -o ro,noatime "$fromdev" "$tomount"; then
+        rmdir "$tomount"
+        return 1
+    fi
+    cp -a "$tomount/." "$todir/" || result=1
+    umount "$tomount" || return 1
+    rmdir "$tomount" || result=1
+    case "$fromdev" in /dev/loop*) losetup -d "$fromdev" || result=1 ;; esac
+    return "$result"
+}
+
+# BusyBox ash supports function-local variables.
+# shellcheck disable=SC3043
+try_snap ()
+{
+    local snap_label snap_mount snap_type snapdata snapdev snapback snapfile cpiopath cpioargs dev snaploop
+    # Look for $snap_label.* in block devices and copy the contents to $snap_mount
+    #   and remember the device and filename for resync on exit in casper.init
+
+    snap_label="${1}"
+    snap_mount="${2}"
+    snap_type="${3}"
+
+    snapdata=$(find_files "${snap_label}.squashfs ${snap_label}.cpio.gz ${snap_label}.ext2")
+    if [ -n "$snapdata" ]; then
+        snapdev="$(echo "$snapdata" | cut -f1 -d ' ')"
+        snapback="$(echo "$snapdata" | cut -f2 -d ' ')"
+        snapfile="$(echo "$snapdata" | cut -f3 -d ' ')"
+        if echo "${snapfile}" | grep -qs '\(squashfs\|ext2\)'; then
+            # squashfs or ext2 snapshot
+            dev=$(get_backing_device "${snapback}/${snapfile}") || return 1
+            if ! do_snap_copy "${dev}" "${snap_mount}" "${snap_type}"; then
+                 log_warning_msg "Impossible to include the ${snapfile} Snapshot"
+                 return 1
+            fi
+        else
+            # cpio.gz snapshot
+            # Unfortunately klibc's cpio is incompatible with the rest of
+            # the world; everything else requires -u -d, while klibc doesn't
+            # implement them. Try to detect whether it's in use.
+            cpiopath="$(which cpio)" || true
+            if [ "$cpiopath" ] && grep -aq /lib/klibc "$cpiopath"; then
+                cpioargs=
+            else
+                cpioargs='-u -d'
+            fi
+            # cpioargs contains separate, fixed options; splitting is intentional.
+            # shellcheck disable=SC2086
+            if ! (cd "${snap_mount}" && zcat "${snapback}/${snapfile}" | cpio -i $cpioargs 2>/dev/null) ; then
+                log_warning_msg "Impossible to include the ${snapfile} Snapshot"
+                return 1
+            fi
+        fi
+        umount "${snapback}"
+    else
+        dev=$(find_cow_device "${snap_label}")
+        if [ -b "${dev}" ]; then
+            if echo "${dev}" | grep -qs loop; then
+                # strange things happens, user confused?
+                snaploop=$( losetup "$dev" | awk '{print $3}' | tr -d '()' )
+                snapfile=${snaploop##*/}
+                snapdev=$(awk '{print $2,$1}' /proc/mounts | grep -es "^$( dirname "$snaploop" )" | cut -f2 -d ' ')
+            else
+                snapdev="${dev}"
+            fi
+            if ! do_snap_copy "${dev}" "${snap_mount}" "${snap_type}" ; then
+                log_warning_msg "Impossible to include the ${snap_label} Snapshot"
+                return 1
+            else
+                if [ -n "${snapfile}" ]; then
+                     # it was a loop device, user confused
+                     umount "$snapdev"
+                fi
+            fi
+        else
+            log_warning_msg "Impossible to include the ${snap_label} Snapshot"
+            return 1
+        fi
+    fi
+    printf 'export %sSNAP="%s:%s:%s"\n' "$snap_type" "/cow${snap_mount#"$rootmnt"}" "$snapdev" "$snapfile" >> /etc/casper.conf # for resync on reboot/halt
+    return 0
+}
+
+setup_overlay() {
+    image_directory="$1"
+    rootmnt="$2"
+
+    # Mount up the writable layer, if it is persistent then it may well
+    # tell us what format we should be using.
+    mkdir -p /cow
+    cowdevice="tmpfs"
+    cow_fstype="tmpfs"
+    cow_mountopt="rw,noatime,mode=755"
+
+    # Looking for "$(root_persistence_label)" device or file
+    if [ -n "${PERSISTENT}" ]; then
+        cowprobe=$(find_cow_device "$(root_persistence_label)")
+        if [ -b "${cowprobe}" ]; then
+            cowdevice=${cowprobe}
+            cow_fstype=$(get_fstype "${cowprobe}")
+            cow_mountopt="rw,noatime"
+        else
+            # quiet is supplied by initramfs-tools before Casper is sourced.
+            # shellcheck disable=SC2154
+            [ "$quiet" != "y" ] && log_warning_msg "Unable to find the persistent medium"
+        fi
+    fi
+
+    mount -t "$cow_fstype" -o "$cow_mountopt" "$cowdevice" /cow || {
+        panic "Cannot mount $cowdevice on /cow"; return 1;
+    }
+
+    # Work out if this is an existing persistance partition and if so
+    # move its existing "upper" into a new upper directory.
+    if [ ! -d /cow/upper ]; then
+        mkdir -p /cow/upper
+        for cow_content in /cow/* /cow/.[!.]* /cow/..?*
+        do
+            case "$cow_content" in
+            /cow/lost+found|/cow/upper|/cow/work|/cow/log|/cow/crash|/cow/install-logs-*)     continue ;;
+            esac
+
+            [ -e "$cow_content" ] || [ -L "$cow_content" ] || continue
+            mv "$cow_content" /cow/upper || return 1
+        done
+    fi
+    mkdir -p /cow/work
+
+    modprobe "$MP_QUIET" -b overlay || {
+        panic "OverlayFS support is unavailable"; return 1;
+    }
+
+    # run-init can't deal with images in a subdir, but we're going to
+    # move all of these away before it runs anyway.  No, we're not,
+    # put them in / since move-mounting them into / breaks mono and
+    # some other apps.
+
+    # Must end in /, as otherthings are concatenated to it
+    croot="/"
+
+    # Let's just mount the read-only file systems first
+    rofslist=""
+
+    mkdir -p "${croot}"
+
+    # Multi-layer filesystem
+    if [ -n "$LAYERFS_PATH" ]; then
+        if [ "$LAYERFS_PATH" = "${LAYERFS_PATH#/}" ]; then
+            # Relative path
+            LAYERFS_PATH="${image_directory}/${LAYERFS_PATH}"
+        fi
+
+        layer_dir=${LAYERFS_PATH%/*}
+        layer_name=${LAYERFS_PATH##*/}
+        layer_name=${layer_name%.*}
+        layer_ext=${LAYERFS_PATH##*.}
+        layer_err=""
+        layers=""
+        # compute list of depending layers
+        while :; do
+            layer_cur="${layer_dir}/${layer_name}.${layer_ext}"
+            if [ ! -f "${layer_cur}" ]; then
+                layer_err="${layer_err}\n '${layer_cur}' doesn't exist."
+            fi
+
+            layers="${layer_dir}/${layer_name} ${layers}"
+
+            parent_layer_name=${layer_name%.*}
+            if [ "${parent_layer_name}" = "${layer_name}" ]; then
+                break
+            fi
+            layer_name=${parent_layer_name}
+        done
+
+        # Exit with error if a layer is missing
+        if [ -n "${layer_err}" ]; then
+            panic "File system layers are missing:${layer_err}"
+            return 1
+        fi
+
+        for image in ${layers}; do
+            image="${image}.${layer_ext}"
+            imagename=${image##*/}
+            mount_live_image "$image" "${croot}${imagename}" || return 1
+            rofslist="${croot}${imagename} ${rofslist}"
+
+        done
+
+    # Non multi-layer cases
+    else
+        for image_type in "ext2" "squashfs" "dwarfs" "dir" ; do
+            for image in "${image_directory}"/*."${image_type}"; do
+                imagename=${image##*/}
+
+                if [ -d "${image}" ]; then
+                    # it is a plain directory: do nothing
+                    rofslist="${image} ${rofslist}"
+                elif [ -f "${image}" ]; then
+                    mount_live_image "$image" "${croot}${imagename}" || return 1
+                    rofslist="${croot}${imagename} ${rofslist}"
+
+                fi
+            done
+        done
+    fi
+
+    mounts=""
+    for mount in $rofslist
+    do
+        mounts="$mounts:$mount"
+    done
+    mounts="${mounts#:}"
+    [ -n "$mounts" ] || { panic "No lower filesystem mounted"; return 1; }
+    mount -t overlay -o "upperdir=/cow/upper,lowerdir=$mounts,workdir=/cow/work" /cow "$rootmnt" || {
+        panic "Overlay mount failed"; return 1;
+    }
+
+    # Adding other custom mounts
+    if [ -n "${PERSISTENT}" ]; then
+        # directly mount /home
+        # FIXME: add a custom mounts configurable system
+        homecow=$(find_cow_device "${home_persistence}" )
+        if [ -b "${homecow}" ]; then
+            mount -t "$(get_fstype "$homecow")" -o rw,noatime "${homecow}" "${rootmnt}/home"
+            export HOMEMOUNTED=1 # used to proper calculate free space in do_snap_copy()
+        else
+            # quiet is supplied by initramfs-tools before Casper is sourced.
+            # shellcheck disable=SC2154
+            [ "$quiet" != "y" ] && log_warning_msg "Unable to find the persistent home medium"
+        fi
+        # Look for other snapshots to copy in
+        try_snap "${root_snapshot_label}" "${rootmnt}" "ROOT"
+        try_snap "${home_snapshot_label}" "${rootmnt}/home" "HOME"
+    fi
+
+    if [ -n "${SHOWMOUNTS}" ]; then
+        for d in ${rofslist}; do
+            mkdir -p "${rootmnt}/${LIVE_MEDIA_PATH}/${d##*/}"
+            case "$d" in
+                *.dir) # do nothing # mount -o bind "${d}" "${rootmnt}/${LIVE_MEDIA_PATH}/${d##*/}"
+                    ;;
+                *)
+                    mount -o move "${d}" "${rootmnt}/${LIVE_MEDIA_PATH}/${d##*/}"
+                    ;;
+            esac
+        done
+    fi
+
+    # Preserve every lower mount across run-init, including FUSE mounts.
+    # SHOWMOUNTS already moved them into the live root.
+    if [ -z "${SHOWMOUNTS}" ]; then
+        first=yes
+        for d in $rofslist; do
+            case "$d" in *.dir) continue ;; esac
+            if [ "$first" = yes ]; then
+                target="${rootmnt}/rofs"
+                first=no
+            else
+                target="${rootmnt}/casper/${d##*/}"
+            fi
+            mkdir -p "$target"
+            mount -o move "$d" "$target" || panic "Cannot preserve live mount $d"
+        done
+    fi
+
+}
+
+# BusyBox ash supports function-local variables.
+# shellcheck disable=SC3043
+check_dev ()
+{
+    local sysdev devname skip_uuid_check parentdev fstype devuid loopdevname
+    sysdev="${1}"
+    devname="${2}"
+    skip_uuid_check="${3}"
+    parentdev="${4}"
+    if [ -z "${devname}" ]; then
+        devname=$(sys2dev "${sysdev}")
+    fi
+
+    if [ -d "${devname}" ]; then
+        mount -o bind "${devname}" $mountpoint || return 1
+        if is_casper_path $mountpoint; then
+            echo $mountpoint
+            return 0
+        else
+            umount "$mountpoint"
+            return 1
+        fi
+    fi
+    [ -e "$devname" ] || return 1
+
+    if [ -n "${LIVEMEDIA_OFFSET}" ]; then
+        loopdevname=$(setup_loop "${devname}" "loop" "/sys/block/loop*" "${LIVEMEDIA_OFFSET}")
+        devname="${loopdevname}"
+    fi
+
+    fstype=$(get_fstype "${devname}")
+    if is_supported_fs "$fstype"; then
+        devuid=$(blkid -o value -s UUID "$devname")
+        [ -n "$devuid" ] && grep -Fqx "$devuid" "$tried" && return 1
+        mount -t "$fstype" -o ro,noatime "${devname}" $mountpoint || return 1
+        [ -n "$devuid" ] && echo "$devuid" >> $tried
+        if is_casper_path $mountpoint && \
+           ([ "$skip_uuid_check" ] || [ "$UUID" = "$devuid" ] || matches_uuid $mountpoint); then
+            if [ -n "$parentdev" ] && [ -z "$NOPERSISTENT" ]; then
+                umount $mountpoint
+                find_or_create_persistent_partition "$parentdev" 1>&2
+                mount -t "$fstype" -o ro,noatime "${devname}" $mountpoint || return 1
+            fi
+            echo $mountpoint
+            return 0
+        else
+            umount $mountpoint
+        fi
+    fi
+
+    if [ -n "${LIVEMEDIA_OFFSET}" ]; then
+        losetup -d "${loopdevname}"
+    fi
+    return 1
+}
+
+is_mapper() {
+    case "$1" in /dev/mapper/control) return 1 ;; /dev/mapper/?*) return 0 ;; esac
+    return 1
+}
+
+is_md() {
+    case "$1" in /dev/md[0-9]*) return 0 ;; esac
+    return 1
+}
+
+# BusyBox ash supports function-local variables.
+# shellcheck disable=SC3043
+find_livefs() {
+    local timeout sysblock devname fstype dev
+    timeout="${1}"
+    # first look at the one specified in the command line
+    if [ -n "$LIVEMEDIA" ]; then
+        if check_dev "null" "${LIVEMEDIA}" "skip_uuid_check"; then
+            return 0
+        fi
+    fi
+    # don't start autodetection before timeout has expired
+    if [ -n "${LIVEMEDIA_TIMEOUT}" ]; then
+        if [ "${timeout}" -lt "${LIVEMEDIA_TIMEOUT}" ]; then
+            return 1
+        fi
+    fi
+    # or do the scan of block devices
+    for sysblock in /sys/block/*; do
+        case "${sysblock##*/}" in loop*|ram*|fd*) continue ;; esac
+        devname=$(sys2dev "${sysblock}")
+        [ -e "$devname" ] || continue
+        fstype=$(get_fstype "${devname}")
+        if /lib/udev/cdrom_id "$devname" > /dev/null; then
+            if check_dev "null" "${devname}" ; then
+                return 0
+            fi
+        elif is_nice_device "${sysblock}" ; then
+            for dev in $(subdevices "${sysblock}"); do
+                if check_dev "${dev}" "" "" "$(sys2dev "${sysblock}")"; then
+                    return 0
+                fi
+            done
+        elif is_md "${devname}" || is_mapper "${devname}" ; then
+            if check_dev "null" "${devname}" ; then
+                return 0
+            fi
+        elif [ "$fstype" = squashfs ] || [ "$fstype" = ext4 ] ||
+             [ "$fstype" = ext3 ] || [ "$fstype" = ext2 ] || [ "$fstype" = btrfs ]; then
+            # This is an ugly hack situation, the block device has
+            # an image directly on it.  It's hopefully
+            # casper, so take it and run with it.
+            ln -s "${devname}" "${devname}.${fstype}"
+            echo "${devname}.${fstype}"
+            return 0
+        fi
+    done
+    # s390x HMC dvd/usb support
+    if [ -x /usr/bin/hmcdrvfs ]; then
+        if modprobe hmcdrv; then
+            hmcdrvfs $mountpoint || true
+            if is_casper_path $mountpoint && \
+                    ([ "$skip_uuid_check" ] || matches_uuid $mountpoint); then
+                echo $mountpoint
+                return 0
+            fi
+        fi
+    fi
+    return 1
+}
+
+mountroot() {
+    exec 6>&1
+    exec 7>&2
+    exec > casper.log
+    exec 2>&1
+    tail -f casper.log >&7 &
+    tailpid="$!"
+
+    parse_cmdline
+
+    # Configure networking before looking for a network-hosted live image.
+    if [ -n "$STATICIP" ] && [ "$STATICIP" != frommedia ]; then
+        modprobe "${MP_QUIET}" af_packet # For DHCP
+
+        udevadm trigger
+        udevadm settle
+
+        configure_networking
+        export DEVICE
+    fi
+
+    # quiet is supplied by initramfs-tools before Casper is sourced.
+    # shellcheck disable=SC2154
+    [ "$quiet" != "y" ] && log_begin_msg "Running /scripts/casper-premount"
+    run_scripts /scripts/casper-premount
+    # quiet is supplied by initramfs-tools before Casper is sourced.
+    # shellcheck disable=SC2154
+    [ "$quiet" != "y" ] && log_end_msg
+
+    if [ "${TORAM}" ]; then
+        live_dest="ram"
+    elif [ "${TODISK}" ]; then
+        live_dest="${TODISK}"
+    fi
+    if [ "${live_dest}" ] && [ -z "$PERSISTENT" ]; then
+        NOPERSISTENT="Yes"
+    fi
+
+    if [ -n "$NETBOOT" ]; then
+        if do_netmount ; then
+            livefs_root="${mountpoint}"
+        else
+            panic "Unable to find a live file system on the network"
+        fi
+    else
+        # Scan local devices for the image
+        i=0
+        while [ "$i" -lt 60 ]; do
+            livefs_root=$(find_livefs $i)
+            if [ "${livefs_root}" ]; then
+                break
+            fi
+            if [ "$DPKG_ARCH" = "s390x" ]; then
+                # No more udev events, no more devices, nothing to wait for
+                if udevadm settle --timeout 0 2>/dev/null; then
+                    break
+                fi
+            fi
+            sleep 1
+            i=$((i + 1))
+        done
+
+        if [ -z "${livefs_root}" ]; then
+            if do_interactive_netmount ; then
+                livefs_root="${mountpoint}"
+            fi
+        fi
+    fi
+
+    if [ -z "${livefs_root}" ]; then
+        panic "Unable to find a medium containing a live file system"
+        return 1
+    fi
+
+    if [ "${live_dest}" ]; then
+        log_begin_msg "Copying live_media to ${live_dest}"
+        copy_live_to "${livefs_root}" "${live_dest}" || {
+            panic "Cannot copy live medium to $live_dest"
+            return 1
+        }
+        log_end_msg
+    fi
+
+    mount_images_in_directory "${livefs_root}" "${rootmnt}" || return 1
+
+    log_end_msg
+
+    # Apply command lines override of HOST, USERNAME and USERFULLNAME
+    [ -n "$CMD_HOST" ] && HOST=$CMD_HOST && export HOST
+    [ -n "$CMD_USERNAME" ] && USERNAME=$CMD_USERNAME && export USERNAME
+    [ -n "$CMD_USERFULLNAME" ] && USERFULLNAME=$CMD_USERFULLNAME && export USERFULLNAME
+    if [ -n "$CMD_HOST" ] || [ -n "$CMD_USERNAME" ] || [ -n "$CMD_USERFULLNAME" ]; then
+        sed -i "s,USERNAME=.*,USERNAME=\"$USERNAME\",g; s,USERFULLNAME=.*,USERFULLNAME=\"$USERFULLNAME\",g; s,HOST=.*,HOST=\"$HOST\",g" /etc/casper.conf
+    fi
+
+    maybe_break casper-bottom
+    # quiet is supplied by initramfs-tools before Casper is sourced.
+    # shellcheck disable=SC2154
+    [ "$quiet" != "y" ] && log_begin_msg "Running /scripts/casper-bottom"
+    run_scripts /scripts/casper-bottom
+    # quiet is supplied by initramfs-tools before Casper is sourced.
+    # shellcheck disable=SC2154
+    [ "$quiet" != "y" ] && log_end_msg
+
+    exec 1>&6 6>&-
+    exec 2>&7 7>&-
+    kill "$tailpid"
+    cp casper.log "${rootmnt}/var/log/"
+    if [ -f /etc/casper.conf ]; then
+        cp /etc/casper.conf "${rootmnt}/etc/"
+    fi
+}

@@ -1,0 +1,35 @@
+#!/bin/sh
+
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Copyright (C) 2026 Uri Herrera <uri_herrera@nxos.org>
+
+# Adapted from Casper 27.04.1's integrated lupin ISO scanner.
+PREREQ=""
+prereqs() {
+    echo "$PREREQ"
+}
+case "$1" in prereqs) prereqs; exit 0 ;; esac
+
+# Provided by the generated initramfs.
+# shellcheck source=/dev/null
+. /scripts/casper-functions
+# shellcheck source=/dev/null
+. /scripts/casper-helpers
+
+iso_path=
+# Kernel command-line arguments are whitespace-separated words.
+# shellcheck disable=SC2013
+for x in $(cat /proc/cmdline); do
+    case "$x" in iso-scan/filename=*) iso_path=${x#iso-scan/filename=} ;; esac
+done
+if [ -n "$iso_path" ]; then
+    if find_path "$iso_path" /isodevice ro; then
+        # param.conf is sourced by initramfs-tools: escape shell metacharacters.
+        escaped_path=$(printf '%s' "$FOUNDPATH" | sed 's/[\\"$`]/\\&/g')
+        printf 'LIVEMEDIA="%s"\nLIVEMEDIA_OFFSET=0\n' "$escaped_path" >> /conf/param.conf
+    else
+        panic "Could not find the ISO $iso_path"
+        exit 1
+    fi
+fi

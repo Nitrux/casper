@@ -1,0 +1,397 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Copyright (C) 2026 Uri Herrera <uri_herrera@nxos.org>
+
+# Sourced by Casper scripts; parsed as sh, executed by BusyBox ash in initramfs.
+# shellcheck shell=sh
+## Casper helper functions, used by casper on boot and by casper-snapshot
+
+MP_QUIET="-q"
+
+if [ ! -x "/bin/fstype" ]; then
+    # klibc not in path -> not in initramfs
+    export PATH="${PATH}:/usr/lib/klibc/bin"
+fi
+
+# shellcheck disable=SC3043
+sys2dev() {
+    local sysdev="${1#/sys}" name
+    name=$(udevadm info -q name -p "$sysdev" 2>/dev/null) || name=${sysdev##*/}
+    printf '/dev/%s\n' "$name"
+}
+
+# shellcheck disable=SC3043
+subdevices() {
+    local sysblock="$1" dev
+    # Probe partitions before their whole device, including hybrid ISO media.
+    for dev in "$sysblock"/* "$sysblock"; do
+        [ -e "$dev/dev" ] && printf '%s\n' "$dev"
+    done
+}
+
+is_supported_fs() {
+    case "$1" in
+        vfat|iso9660|udf|ext2|ext3|ext4|btrfs|ntfs|xfs|jfs|reiserfs) return 0 ;;
+    esac
+    return 1
+}
+
+# fstype emits assignments; keep them local to avoid corrupting callers.
+# BusyBox ash and Debian sh support local variables.
+# shellcheck disable=SC3043,SC2034
+get_fstype() {
+    local FSTYPE=unknown FSSIZE probe
+    if probe=$(fstype < "$1" 2>/dev/null); then
+        eval "$probe"
+        case "$FSTYPE" in
+            ''|unknown) ;;
+            *) printf '%s\n' "$FSTYPE"; return 0 ;;
+        esac
+    fi
+    blkid -s TYPE -o value "$1" 2>/dev/null
+}
+
+where_is_mounted() {
+    # Compare literal device names, not regular expressions, in one pass.
+    awk -v device="$1" '
+        $1 == device { print $2; found = 1; exit }
+        END { if (!found) exit 1 }
+    ' /proc/mounts
+}
+
+lastline() {
+    awk 'END { print }'
+}
+
+# BusyBox ash and Debian sh support local variables.
+# shellcheck disable=SC3043
+base_path() {
+    local testpath
+    testpath=$(realpath "$1") || return 1
+    # Choose the longest mountpoint that is a complete path prefix.
+    # This also terminates when the input path belongs to the root mount.
+    awk -v path="$testpath" '
+        {
+            point = $2
+            gsub(/\\040/, " ", point)
+            gsub(/\\011/, "\t", point)
+            if (point == "/" || path == point || index(path, point "/") == 1) {
+                if (length(point) > length(best)) best = point
+            }
+        }
+        END { if (best != "") print best; else exit 1 }
+    ' /proc/mounts
+}
+
+# BusyBox ash and Debian sh support local variables.
+# shellcheck disable=SC3043
+fs_size() {
+    local dev="$1" mountp="${2:-}" used="${3:-}" temporary='' size result=0
+    if [ -z "$mountp" ]; then
+        if ! mountp=$(where_is_mounted "$dev"); then
+            mountp=$(mktemp -d /mnt/casper-size-XXXXXX) || return 1
+            if ! mount -t "$(get_fstype "$dev")" -o ro "$dev" "$mountp"; then
+                rmdir "$mountp"
+                return 1
+            fi
+            temporary=yes
+        fi
+    fi
+    if [ "$used" = used ]; then
+        size=$(du -ks "$mountp") || result=1
+        size=${size%%[[:space:]]*}
+        case "$size" in ''|*[!0-9]*) result=1 ;; *) size=$((size + size / 20)) ;; esac
+    else
+        size=$(df -Pk "$mountp" | awk 'NR == 2 { print $4 }')
+        case "$size" in ''|*[!0-9]*) result=1 ;; esac
+    fi
+    if [ -n "$temporary" ]; then
+        umount "$mountp" || return 1
+        rmdir "$mountp" || return 1
+    fi
+    [ "$result" -eq 0 ] || return "$result"
+    printf '%s\n' "$size"
+}
+
+# BusyBox ash and Debian sh support local variables.
+# shellcheck disable=SC3043
+setup_loop() {
+    local fspath="$1" module="$2" pattern="$3" offset="${4:-}" dev loopdev
+    modprobe "$MP_QUIET" -b "$module" || return 1
+    udevadm settle
+    if [ "$module" = loop ]; then
+        # Allocate and attach in one operation, avoiding a free-device race.
+        if [ -n "$offset" ]; then
+            losetup --find --show --offset "$offset" "$fspath"
+        else
+            losetup --find --show "$fspath"
+        fi
+        return $?
+    fi
+    # Legacy callers can supply a glob for other loop device families.
+    # shellcheck disable=SC2086
+    for loopdev in $pattern; do
+        [ -r "$loopdev/size" ] || continue
+        [ "$(cat "$loopdev/size")" -eq 0 ] || continue
+        dev=$(sys2dev "$loopdev") || continue
+        if [ -n "$offset" ]; then
+            losetup -o "$offset" "$dev" "$fspath" || return 1
+        else
+            losetup "$dev" "$fspath" || return 1
+        fi
+        printf '%s\n' "$dev"
+        return 0
+    done
+    panic "No loop devices available"
+    return 1
+}
+
+# casper itself no longer uses this function, but it's used by third parties
+# in installers: https://bugs.launchpad.net/ubuntu/+source/casper/+bug/1845535
+#
+# Returns 0 on success
+# returns 1 on mount failure
+# BusyBox ash and Debian sh support local variables.
+# shellcheck disable=SC3043
+try_mount() {
+    local dev="$1" mountp="$2" opts="$3" existing
+    if existing=$(where_is_mounted "$dev"); then
+        if [ "$opts" != ro ]; then
+            mount -o "remount,$opts" "$dev" "$existing" || return 1
+        fi
+        # A previously mounted device still needs to appear at the requested path.
+        [ "$existing" = "$mountp" ] || mount -o bind "$existing" "$mountp" || return 1
+    else
+        mount -t "$(get_fstype "$dev")" -o "$opts" "$dev" "$mountp" || return 1
+    fi
+}
+
+# BusyBox ash and Debian sh support local variables.
+# shellcheck disable=SC3043
+find_cow_device() {
+    local pers_label cow_backing pers_fpath sysblock n dev devname where_mounted loopdev
+    pers_label="${1}"
+
+    udevadm settle
+
+    if [ -e "/dev/disk/by-label/${pers_label}" ]; then
+        printf '/dev/disk/by-label/%s\n' "$pers_label"
+        return 0
+    fi
+
+    cow_backing="/${pers_label}-backing"
+
+    if [ -z "${PERSISTENT_PATH}" ]; then
+        pers_fpath=${pers_label}
+    else
+        pers_fpath=${PERSISTENT_PATH}/${pers_label}
+    fi
+
+    for sysblock in /sys/block/*; do
+        case "${sysblock##*/}" in loop*|ram*|fd*) continue ;; esac
+	# do not ever probe floppies, probing nonexistant ones delays the boot to half an hour and longer
+        n=${sysblock##*/}
+        if [ "${n#fd}" != "$n" ]; then
+            continue
+        fi
+        for dev in $(subdevices "${sysblock}"); do
+            devname=$(sys2dev "${dev}")
+            # Do not add any filesystem types here that might be able to
+            # mount a journalled filesystem and replay the journal. Doing so
+            # will cause data loss when a live CD is booted on a system
+            # where filesystems are in use by hibernated operating systems.
+            case "$(get_fstype "$devname")" in
+                vfat)
+                    :;;
+                *)
+                    continue;;
+            esac
+            if where_mounted=$(where_is_mounted "$devname"); then
+                if [ -e "${where_mounted}/${pers_fpath}" ]; then
+                    mount -o remount,rw "$devname" "$where_mounted" || continue
+                    if loopdev=$(setup_loop "$where_mounted/$pers_fpath" loop "/sys/block/loop*"); then
+                        printf '%s\n' "$loopdev"
+                        return 0
+                    fi
+                fi
+            else
+                mkdir -p "${cow_backing}"
+                mount -w "${devname}" "${cow_backing}" || continue
+                if [ -e "${cow_backing}/${pers_fpath}" ]; then
+                    if loopdev=$(setup_loop "$cow_backing/$pers_fpath" loop "/sys/block/loop*"); then
+                        printf '%s\n' "$loopdev"
+                        return 0
+                    fi
+                    umount "$cow_backing"
+                else
+                    umount "$cow_backing"
+                fi
+            fi
+        done
+    done
+    return 1
+}
+
+root_persistence=
+
+# The default persistence label in 20.04+ is 'writable' but if there
+# is no filesystem with that label and there is one with the old
+# 'casper-rw' label, we use that instead.
+#
+# We delay checking for the writable/casper-rw partitions for as long
+# as possible as it can take a long time for the block devices to show
+# up.
+root_persistence_label () {
+    if [ -z "$root_persistence" ]; then
+        if [ ! -e "/dev/disk/by-label/writable" ] && [ -e "/dev/disk/by-label/casper-rw" ]; then
+            root_persistence=casper-rw
+        else
+            root_persistence=writable
+        fi
+    fi
+    echo $root_persistence
+}
+
+# find_or_create_persistent_partition $dev looks for a partition with
+# the label $(root_persistence_label) (usually writable). If it does
+# not find one, and there is at least 100MiB space on $dev, it creates
+# one there.
+find_or_create_persistent_partition () {
+    # BusyBox ash and the installed Debian sh support local variables.
+    # shellcheck disable=SC3043
+    local DEVICE newpartno maxend start sectorsize size mbr_stash gpt='' append_result=0
+    DEVICE=$1
+
+    udevadm settle
+
+    if [ -e "/dev/disk/by-label/$(root_persistence_label)" ]; then
+        return
+    fi
+    newpartno=$(sfdisk -l "$DEVICE" -q | wc -l)
+    maxend=$(sfdisk "$DEVICE" -l -q -o end | tail -n +2 | sort -n | tail -n1)
+    start=$(((maxend + 1 + 0xfff) & ~0xfff))
+    sectorsize=$(blockdev --getss "$DEVICE")
+    size=$(blockdev --getsize64 "$DEVICE")
+    # Do not bother creating a partition less than 100MiB
+    if [ $((size - start*sectorsize)) -lt $((100*1024*1024)) ]; then
+        return
+    fi
+    # Preserve the hybrid ISO's protective MBR entries 2-4 (LP: #1977644).
+    # Read only the 48 partition-entry bytes, never the boot code/signature.
+    if sfdisk -d "$DEVICE" | grep -q '^label: gpt$'; then
+        gpt=yes
+        mbr_stash=$(mktemp /tmp/casper-mbr-XXXXXX) || return 1
+        if ! dd if="$DEVICE" bs=1 skip=462 count=48 of="$mbr_stash" 2>/dev/null ||
+           [ "$(wc -c < "$mbr_stash")" -ne 48 ]; then
+            rm -f "$mbr_stash"
+            return 1
+        fi
+    fi
+    printf 'start=%s\n' "$start" | sfdisk --no-reread -q "$DEVICE" -a || append_result=$?
+    if [ "$gpt" = yes ]; then
+        if ! dd if="$mbr_stash" bs=1 seek=462 conv=notrunc count=48 of="$DEVICE" 2>/dev/null; then
+            rm -f "$mbr_stash"
+            return 1
+        fi
+        rm -f "$mbr_stash"
+    fi
+    [ "$append_result" -eq 0 ] || return "$append_result"
+    for d in "$DEVICE$newpartno" "${DEVICE}p$newpartno" "${DEVICE}-part$newpartno"; do
+        if [ -e "$d" ]; then
+            mkfs.ext4 -q -L "$(root_persistence_label)" -F "$d"
+            break
+        fi
+    done
+    udevadm trigger
+    udevadm settle
+}
+
+# BusyBox ash and Debian sh support local variables.
+# shellcheck disable=SC3043
+find_files()
+# return the first of $filenames found on vfat and ext2 devices
+# FIXME: merge with above function
+{
+    local filenames sysblock dev devname doumount mntpoint filename
+    filenames="${1}"
+    for sysblock in /sys/block/*; do
+        case "${sysblock##*/}" in loop*|ram*|fd*) continue ;; esac
+        for dev in $(subdevices "${sysblock}"); do
+            devname=$(sys2dev "${dev}")
+            case "$(get_fstype "$devname")" in
+                vfat|ext2)
+                    :;;
+                *)
+                    continue;;
+            esac
+            doumount=
+            if ! mntpoint=$(where_is_mounted "$devname"); then
+                doumount=1
+                mntpoint="/snap-backing"
+                mkdir -p "${mntpoint}"
+                mount -o ro "$devname" "$mntpoint" || continue
+            fi
+            for filename in ${filenames}; do
+                if [ -e "${mntpoint}/${filename}" ]; then
+                    echo "${devname} ${mntpoint} ${filename}"
+                    return 0
+                fi
+            done
+            if [ -n "${doumount}" ]; then
+                umount "${mntpoint}"
+            fi
+        done
+    done
+    return 1
+}
+
+
+
+# Adapted from upstream's integrated lupin ISO-discovery helpers.
+wait_for_devs() {
+    [ ! -e /dev/.initramfs/lupin-waited-for-devs ] || return 0
+    udevadm trigger --subsystem-match=block
+    udevadm settle
+    for module in ext2 ext3 ext4 btrfs udf iso9660 xfs jfs reiserfs vfat ntfs; do
+        modprobe -q "$module" || true
+    done
+    mkdir -p /dev/.initramfs
+    touch /dev/.initramfs/lupin-waited-for-devs
+}
+
+# FOUNDDEV and FOUNDPATH are returned to the ISO scan premount script.
+# BusyBox ash and Debian sh support function-local variables.
+# shellcheck disable=SC3043,SC2034
+find_path() {
+    local path="$1" default_mountpoint="${2:-/tmpmountpoint}" mountoptions="${3:-ro}"
+    local trial_number sysblock dev devname devfstype mountpoint owned
+    FOUNDDEV=
+    FOUNDPATH=
+    case "$path" in /*) ;; *) return 1 ;; esac
+    wait_for_devs || return 1
+    mkdir -p "$default_mountpoint" || return 1
+    for trial_number in 1 2 3; do
+        [ "$trial_number" -eq 1 ] || sleep 3
+        for sysblock in /sys/block/*; do
+            case "${sysblock##*/}" in ram*|loop*|fd*) continue ;; esac
+            for dev in $(subdevices "$sysblock"); do
+                devname=$(sys2dev "$dev") || continue
+                devfstype=$(get_fstype "$devname") || continue
+                is_supported_fs "$devfstype" || continue
+                owned=
+                if ! mountpoint=$(where_is_mounted "$devname"); then
+                    mountpoint=$default_mountpoint
+                    mount -t "$devfstype" -o "$mountoptions" "$devname" "$mountpoint" || continue
+                    owned=yes
+                fi
+                if [ -f "$mountpoint$path" ]; then
+                    FOUNDDEV=$devname
+                    FOUNDPATH=$mountpoint$path
+                    return 0
+                fi
+                [ -z "$owned" ] || umount "$mountpoint" || return 1
+            done
+        done
+    done
+    return 1
+}

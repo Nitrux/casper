@@ -1,0 +1,126 @@
+#!/bin/sh -e
+
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Copyright (C) 2026 Uri Herrera <uri_herrera@nxos.org>
+
+# initramfs hook for casper
+
+PREREQS=""
+
+# Output pre-requisites
+prereqs()
+{
+       echo "$PREREQS"
+}
+
+case "$1" in
+    prereqs)
+       prereqs
+       exit 0
+       ;;
+esac
+
+# Provided by the installed system or generated initramfs.
+# shellcheck source=/dev/null
+. /usr/share/initramfs-tools/hook-functions
+
+manual_add_modules overlay
+
+# Commands required by filesystem probing and persistence setup
+copy_exec /sbin/losetup /sbin
+copy_exec "$(command -v blkid)" /sbin
+copy_exec "$(command -v blockdev)" /sbin
+copy_exec "$(command -v realpath)" /usr/bin
+copy_exec /sbin/mkfs.ext4 /sbin
+copy_exec /sbin/sfdisk /sbin
+
+mkdir -p "${DESTDIR}/lib/udev/rules.d"
+cp -p /lib/udev/rules.d/60-cdrom_id.rules "${DESTDIR}/lib/udev/rules.d/"
+copy_exec /lib/udev/cdrom_id /lib/udev
+copy_exec /usr/bin/eject /bin
+copy_exec /sbin/swapon /sbin
+
+# cifs boot
+if [ -x /sbin/mount.cifs ]; then
+    copy_exec /sbin/mount.cifs /sbin
+    for x in cifs md4 des_generic; do
+        manual_add_modules "$x"
+    done
+fi
+
+# HMC s390x boot
+if [ -x /usr/bin/hmcdrvfs ]; then
+    mkdir -p "${DESTDIR}/usr/bin"
+    copy_exec /usr/bin/hmcdrvfs /usr/bin
+    manual_add_modules hmcdrv
+fi
+
+# squashfs
+manual_add_modules squashfs
+manual_add_modules loop
+
+# random file system modules
+manual_add_modules vfat
+manual_add_modules ext3
+manual_add_modules ext4
+manual_add_modules btrfs
+manual_add_modules udf
+manual_add_modules xfs
+manual_add_modules jfs
+manual_add_modules reiserfs
+# needed for vfat. :-/
+manual_add_modules nls_cp437
+manual_add_modules nls_utf8
+manual_add_modules nls_iso8859-1
+
+# cdrom modules
+manual_add_modules sr_mod
+manual_add_modules ide-cd
+manual_add_modules sbp2
+manual_add_modules ohci1394
+
+cp /usr/share/initramfs-tools/scripts/casper-functions "$DESTDIR/scripts"
+cp /usr/share/initramfs-tools/scripts/casper-helpers "$DESTDIR/scripts"
+
+auto_add_modules net
+
+if [ -e /etc/casper.conf ]; then
+    mkdir -p "${DESTDIR}/etc"
+    cp /etc/casper.conf "${DESTDIR}/etc"
+fi
+
+if [ "$CASPER_GENERATE_UUID" ]; then
+    # Unique ID
+    mkdir -p "$DESTDIR/conf" "$DESTDIR/conf/conf.d"
+    uuidgen -r > "$DESTDIR/conf/uuid.conf"
+    cat <<EOF > "$DESTDIR/conf/conf.d/default-boot-to-casper.conf"
+if [ -z "\$BOOT" ]; then
+    export BOOT=casper
+fi
+EOF
+fi
+
+# DwarFS is required in early userspace, before the live root is available.
+manual_add_modules fuse
+if [ -x /usr/lib/dwarfs-tools/dwarfs-universal ]; then
+    copy_exec /usr/lib/dwarfs-tools/dwarfs-universal /usr/lib/dwarfs-tools
+    mkdir -p "$DESTDIR/usr/bin"
+    cat > "$DESTDIR/usr/bin/dwarfs" <<'EOF'
+#!/bin/sh
+
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Copyright (C) 2026 Uri Herrera <uri_herrera@nxos.org>
+
+exec /usr/lib/dwarfs-tools/dwarfs-universal --tool=dwarfs "$@"
+EOF
+    chmod 0755 "$DESTDIR/usr/bin/dwarfs"
+else
+    copy_exec /usr/bin/dwarfs /usr/bin
+fi
+
+# Upstream netboot identification, using this fork's actual binary package.
+casper_version=$(dpkg-query -f '${Version}' -W nx-casper 2>/dev/null) || casper_version=unknown
+mkdir -p "$DESTDIR/conf/conf.d"
+printf 'CASPER_VERSION=%s\n' "$casper_version" > "$DESTDIR/conf/conf.d/casper-version.conf"

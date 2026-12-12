@@ -1,0 +1,79 @@
+#!/bin/sh
+
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Copyright (C) 2026 Uri Herrera <uri_herrera@nxos.org>
+# Copyright (C) 2008 Dell Inc.
+#
+# Original author: Mario Limonciello <Mario_Limonciello@Dell.com>
+#
+# Regenerate the matching UUID in an initramfs and its live-media marker.
+
+set -e
+
+help() {
+ echo
+ echo "USAGE: $0 initrd.{l,g}z <path-to-new-initrd> <path-to-new-casper-uuid> "
+ echo
+ echo "initrd.{l,g}z is the absolute path to the original gzipped or lzmaed initramfs"
+ echo "<path-to-new-initrd> is the destination directory for the new compressed initramfs"
+ echo "<path-to-new-casper-uuid> is the destination directory for the new casper-uuid-TYPE "
+ echo
+ echo "if either path is absent, they will end up in the current directory "
+ echo "TYPE is determined by an already existing casper-uuid-* or by 'uname -s'"
+}
+
+if [ "$#" = "0" ] || [ "$1" = -h ] || [ "$1" = --help ]; then
+	help
+	exit 3
+fi
+
+CWD=$(pwd)
+case "$1" in
+    *.lz) COMPRESSOR=lzma; SUFFIX=.lz ;;
+    *.gz) COMPRESSOR=gzip; SUFFIX=.gz ;;
+    *) echo "Unsupported archive type." >&2; exit 2 ;;
+esac
+INPUT=$(realpath "$1")
+[ -f "$INPUT" ] || { echo "Initramfs does not exist: $1" >&2; exit 1; }
+COMPRESS_DIR=$CWD
+CASPERDIR=$CWD
+if [ -n "${2:-}" ] && [ -d "$2" ]; then
+    COMPRESS_DIR=$(realpath "$2")
+fi
+if [ -n "${3:-}" ] && [ -d "$3" ]; then
+    CASPERDIR=$(realpath "$3")
+fi
+TEMPDIR=$(mktemp -d "${TMPDIR:-/tmp}/casper-uuid-XXXXXX")
+OUTPUT=
+cleanup() {
+    [ -z "$OUTPUT" ] || rm -f "$OUTPUT"
+    rm -rf "$TEMPDIR"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+mkdir "$TEMPDIR/root"
+# Separate stages so a decompression or cpio error cannot be hidden by
+# a successful final command in a pipeline.
+"$COMPRESSOR" -cd "$INPUT" > "$TEMPDIR/archive.cpio"
+cd "$TEMPDIR/root"
+cpio -id --no-absolute-filenames < "$TEMPDIR/archive.cpio"
+mkdir -p conf
+uuidgen -r > conf/uuid.conf
+find . -print0 > "$TEMPDIR/files"
+cpio --quiet --null -o -H newc < "$TEMPDIR/files" > "$TEMPDIR/new.cpio"
+OUTPUT=$(mktemp "$COMPRESS_DIR/.casper-initrd-XXXXXX")
+"$COMPRESSOR" -9c < "$TEMPDIR/new.cpio" > "$OUTPUT"
+chmod 0644 "$OUTPUT"
+mv -f "$OUTPUT" "$COMPRESS_DIR/initrd$SUFFIX"
+OUTPUT=
+# Preserve the single existing marker name instead of counting redirected ls output.
+set -- "$CASPERDIR"/casper-uuid-*
+if [ "$#" -eq 1 ] && [ -f "$1" ]; then
+    cp conf/uuid.conf "$1"
+else
+    TYPE=$(uname -r)
+    TYPE=${TYPE##*-}
+    cp conf/uuid.conf "$CASPERDIR/casper-uuid-$TYPE"
+fi
+cd "$CWD"
