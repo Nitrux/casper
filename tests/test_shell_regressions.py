@@ -8,6 +8,7 @@ import lzma
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import tempfile
 import unittest
@@ -27,6 +28,34 @@ class ShellRegressions(unittest.TestCase):
         result = self.shell(script, *args, shell=shell)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result.stdout
+
+    @unittest.skipUnless(os.environ.get('INITRAMFS_HOOK_FUNCTIONS'),
+                         'Set INITRAMFS_HOOK_FUNCTIONS to the real initramfs-tools helper')
+    def test_dwarfs_binary_staged_at_launcher_path(self):
+        # Exercise Debian's actual copy_exec, with an initially absent directory.
+        helper = os.environ['INITRAMFS_HOOK_FUNCTIONS']
+        hook = (ROOT / 'hooks/casper').read_text()
+        statement = next(line.strip() for line in hook.splitlines()
+                         if line.strip().startswith('copy_exec /usr/lib/dwarfs-tools/dwarfs-universal'))
+        args = shlex.split(statement)
+        target = args[2] if len(args) > 2 else args[1]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / 'dwarfs-universal'
+            source.write_text('#!/bin/sh\nexit 0\n')
+            source.chmod(0o755)
+            stage = root / 'initramfs'
+            stage.mkdir()
+            self.check_shell('''
+                . "$1"
+                verbose=n
+                DESTDIR=$4
+                copy_exec "$2" "$3"
+            ''', helper, source, target, stage)
+            expected = stage / 'usr/lib/dwarfs-tools/dwarfs-universal'
+            self.assertTrue(expected.is_file(), 'DwarFS launcher target is absent from initramfs')
+            self.assertTrue(os.access(expected, os.X_OK))
+            self.assertEqual(expected.read_bytes(), source.read_bytes())
 
     def test_probe_falls_back_after_fstype_failure(self):
         self.check_shell(functions('scripts/casper-helpers') + '''

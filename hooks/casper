@@ -104,7 +104,9 @@ fi
 # DwarFS is required in early userspace, before the live root is available.
 manual_add_modules fuse
 if [ -x /usr/lib/dwarfs-tools/dwarfs-universal ]; then
-    copy_exec /usr/lib/dwarfs-tools/dwarfs-universal /usr/lib/dwarfs-tools
+    # Use a full filename: a missing destination directory is otherwise a file.
+    copy_exec /usr/lib/dwarfs-tools/dwarfs-universal /usr/lib/dwarfs-tools/dwarfs-universal
+    [ -x "$DESTDIR/usr/lib/dwarfs-tools/dwarfs-universal" ]
     mkdir -p "$DESTDIR/usr/bin"
     cat > "$DESTDIR/usr/bin/dwarfs" <<'EOF'
 #!/bin/sh

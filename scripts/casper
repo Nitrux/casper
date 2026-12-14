@@ -798,7 +798,7 @@ check_dev ()
     fstype=$(get_fstype "${devname}")
     if is_supported_fs "$fstype"; then
         devuid=$(blkid -o value -s UUID "$devname")
-        [ -n "$devuid" ] && grep -Fqx "$devuid" "$tried" && return 1
+        [ -n "$devuid" ] && grep -Fqxs "$devuid" "$tried" && return 1
         mount -t "$fstype" -o ro,noatime "${devname}" $mountpoint || return 1
         [ -n "$devuid" ] && echo "$devuid" >> $tried
         if is_casper_path $mountpoint && \
